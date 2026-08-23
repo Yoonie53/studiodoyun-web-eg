@@ -7,6 +7,12 @@
  *   GOOGLE_SHEET_ID              시트 URL의 /d/ 와 /edit 사이 문자열
  *   GOOGLE_SHEET_RANGE           (선택) 기본값 "A:E" (첫 번째 탭)
  *
+ * 문자 알림 (선택 — 넷 다 없으면 문자 단계를 건너뜁니다):
+ *   SOLAPI_API_KEY               Solapi API Key
+ *   SOLAPI_API_SECRET            Solapi API Secret
+ *   SOLAPI_SENDER                Solapi 에 사전 등록한 발신번호
+ *   SOLAPI_ADMIN_TO              알림을 받을 번호 (쉼표로 여러 개 가능)
+ *
  * 외부 의존성 없음 — Node 내장 crypto 로 JWT 를 직접 서명합니다.
  */
 
@@ -118,6 +124,103 @@ function loadCredentials() {
   return { client_email, private_key };
 }
 
+/* ---------------------------------------------------------------------------
+ * Solapi 문자 발송
+ * ------------------------------------------------------------------------- */
+
+const SOLAPI_ENDPOINT = 'https://api.solapi.com/messages/v4/send-many/detail';
+
+/** EUC-KR 기준 바이트 수. 90 바이트를 넘으면 SMS 가 아니라 LMS 로 보내야 합니다. */
+function smsByteLength(text) {
+  let n = 0;
+  for (const ch of text) n += ch.charCodeAt(0) > 0x7f ? 2 : 1;
+  return n;
+}
+
+function digitsOnly(value) {
+  return String(value || '').replace(/\D/g, '');
+}
+
+/**
+ * 대표에게 신청 알림 문자를 보냅니다.
+ * 환경변수가 하나라도 없으면 조용히 건너뜁니다(문자는 부가 기능).
+ * 반환값: 'sent' | 'skipped' | 'failed'
+ */
+async function notifyBySms({ name, phone, insta, submittedAt }) {
+  const apiKey = process.env.SOLAPI_API_KEY;
+  const apiSecret = process.env.SOLAPI_API_SECRET;
+  const from = digitsOnly(process.env.SOLAPI_SENDER);
+  const recipients = (process.env.SOLAPI_ADMIN_TO || '')
+    .split(',')
+    .map(digitsOnly)
+    .filter(Boolean);
+
+  if (!apiKey || !apiSecret || !from || recipients.length === 0) {
+    return 'skipped';
+  }
+
+  const text =
+    `[스튜디오도윤] 새 상담 신청\n\n` +
+    `이름: ${name}\n` +
+    `연락처: ${phone}\n` +
+    `인스타: @${insta}\n` +
+    `접수: ${submittedAt.slice(5, 16)}`;
+
+  const type = smsByteLength(text) <= 90 ? 'SMS' : 'LMS';
+
+  // Solapi 인증: HMAC-SHA256(date + salt, apiSecret)
+  const date = new Date().toISOString();
+  const salt = crypto.randomBytes(32).toString('hex');
+  const signature = crypto
+    .createHmac('sha256', apiSecret)
+    .update(date + salt)
+    .digest('hex');
+
+  const res = await fetch(SOLAPI_ENDPOINT, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization:
+        `HMAC-SHA256 apiKey=${apiKey}, date=${date}, salt=${salt}, signature=${signature}`,
+    },
+    body: JSON.stringify({
+      messages: recipients.map((to) => ({
+        to,
+        from,
+        text,
+        type,
+        ...(type === 'LMS' ? { subject: '새 상담 신청' } : {}),
+      })),
+    }),
+  });
+
+  const bodyText = await res.text();
+  if (!res.ok) {
+    throw new Error(`solapi ${res.status}: ${bodyText}`);
+  }
+
+  // 요청 자체는 200 이어도 개별 건이 실패할 수 있습니다.
+  let parsed = null;
+  try { parsed = JSON.parse(bodyText); } catch { /* 형식이 바뀌었어도 무시 */ }
+  const failed = parsed && Number(parsed.failedMessageList?.length || 0) > 0;
+  if (failed) {
+    throw new Error(`solapi partial failure: ${JSON.stringify(parsed.failedMessageList)}`);
+  }
+
+  return 'sent';
+}
+
+/** 한국 시간 기준 "2026-08-23 18:06:12". 시트에서 정렬이 되도록 이 형식을 씁니다. */
+function kstTimestamp() {
+  const parts = new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Seoul',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hour12: false,
+  }).format(new Date());
+  return parts.replace(',', '');
+}
+
 function clean(value) {
   return typeof value === 'string' ? value.trim().slice(0, MAX_LEN) : '';
 }
@@ -171,7 +274,7 @@ module.exports = async function handler(req, res) {
     return res.status(500).json({ ok: false, error: 'server_not_configured' });
   }
 
-  const submittedAt = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' });
+  const submittedAt = kstTimestamp();
   const source = clean(req.headers['referer'] || '') || '-';
 
   try {
@@ -182,5 +285,15 @@ module.exports = async function handler(req, res) {
     return res.status(502).json({ ok: false, error: 'sheet_write_failed' });
   }
 
-  return res.status(200).json({ ok: true });
+  // 시트 기록이 곧 접수 완료다. 문자는 알림일 뿐이므로, 실패해도 신청자에게는
+  // 성공으로 응답한다 — 문자 한도 초과 때문에 신청을 놓치는 게 더 큰 손실이다.
+  let notified = 'skipped';
+  try {
+    notified = await notifyBySms({ name, phone, insta, submittedAt });
+  } catch (err) {
+    notified = 'failed';
+    console.error('sms notify failed:', err.message);
+  }
+
+  return res.status(200).json({ ok: true, notified });
 };
