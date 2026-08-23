@@ -285,6 +285,7 @@
   .btn--light{background:var(--bg);color:var(--ink);border-color:var(--bg);width:100%;justify-content:center;}
   .btn--light:hover{background:transparent;color:var(--bg);border-color:var(--bg);}
   .btn:disabled{opacity:.45;cursor:not-allowed;transform:none;}
+  .hp{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden;}
 
   .done{display:none;text-align:center;padding:2.5rem 0;}
   .done.show{display:block;animation:fade .7s ease both;}
@@ -505,6 +506,10 @@
             <input type="checkbox" id="agree" name="agree" required>
             <span>상담 진행을 위한 <a href="#" onclick="return false;">개인정보 수집·이용</a>에 동의합니다. 수집한 정보는 상담 목적으로만 사용되며, 종료 후 지체 없이 파기합니다.</span>
           </label>
+          <div class="hp" aria-hidden="true">
+            <label for="company">Company</label>
+            <input type="text" id="company" name="company" tabindex="-1" autocomplete="off">
+          </div>
           <button type="submit" class="btn btn--light" id="submitBtn">신청서 보내기 <span class="arrow">→</span></button>
         </form>
       </div>
@@ -597,27 +602,26 @@
     var payload = {
       name:  document.getElementById('name').value.trim(),
       phone: document.getElementById('phone').value.trim(),
-      insta: document.getElementById('insta').value.trim().replace(/^@/,'')
+      insta: document.getElementById('insta').value.trim().replace(/^@/,''),
+      company: document.getElementById('company').value
     };
 
-    /* =====================================================================
-       ▼▼▼ 실제 접수처 연결 지점 ▼▼▼
-       아래 주석을 해제하고 ENDPOINT 를 바꾸면 실제로 데이터가 전송됩니다.
-       (구글폼 / Formspree / 채널톡 / 자체 서버 등)
+    function showError(){
+      btn.disabled = false;
+      btn.innerHTML = '다시 시도하기 <span class="arrow">\u2192</span>';
+    }
 
-       fetch('https://ENDPOINT_URL', {
-         method: 'POST',
-         headers: {'Content-Type':'application/json'},
-         body: JSON.stringify(payload)
-       }).then(showDone).catch(function(){
-         btn.disabled = false;
-         btn.innerHTML = '다시 시도하기 <span class="arrow">→</span>';
-       });
-       ▲▲▲ 연결 전에는 아래 데모 동작이 실행됩니다 ▲▲▲
-    ===================================================================== */
-
-    console.log('신청 데이터:', payload);
-    setTimeout(showDone, 700);
+    fetch('/api/apply', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(payload)
+    }).then(function(res){
+      if(!res.ok) throw new Error('http ' + res.status);
+      return res.json();
+    }).then(function(data){
+      if(data && data.ok) showDone();
+      else showError();
+    }).catch(showError);
 
     function showDone(){
       box.classList.add('sent');

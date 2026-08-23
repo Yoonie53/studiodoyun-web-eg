@@ -1,0 +1,8 @@
+# 절대 커밋하지 마세요 — 구글 서비스 계정 키
+*.json
+!package.json
+!vercel.json
+.env
+.env.*
+.vercel
+node_modules
